@@ -695,10 +695,8 @@ usbutils
 # Console keyboard maps (essential — without this kbd may be wrong layout)
 console-setup
 kbd
-# Onboard's docked/start-hidden GSettings vendor override is compiled by
-# installer/onboard-defaults.sh in the 0090 chroot hook.  The desktop's
-# GLib libraries alone do not provide glib-compile-schemas or gsettings.
-# Include the utility BEFORE hooks run (also needed after copy-install).
+# GLib GSettings/schema utilities used by desktop components.
+# Keep available in both the Live image and copy-installed systems.
 libglib2.0-bin
 # loadkeys is part of kbd — no separate package needed
 
@@ -1186,23 +1184,12 @@ if [ "$DE_RC" -ne 0 ]; then
     exit 1
 fi
 
-# Set the same Onboard docked keyboard defaults on the LIVE filesystem
-# that the installed-system stage applies to its target. In particular,
-# start-minimized must be set BEFORE Qtile's Onboard autostart. The live
-# session adjusts dock-height again for its actual display dimensions.
-if [ ! -f /usr/share/glib-2.0/schemas/org.onboard.gschema.xml ]; then
-    echo '  x Live desktop is missing the Onboard GSettings schema.'
-    exit 1
-fi
+# The desktop now uses osm-keyboard. Keyboard presentation and
+# visibility are owned by the AlternixDE osm-keyboard integration.
 # The AlternixDE installer may delete its source directory while it is
-# still the shell's cwd. Move to an existing directory before starting a
-# new shell to avoid getcwd warnings during GSettings compilation.
+# still the shell's cwd, so return to / before continuing with Live setup.
 cd /
-if ! bash /installer/onboard-defaults.sh / 30 Nightshade 1280 800; then
-    echo '  x Could not compile Onboard defaults for the Live desktop.'
-    exit 1
-fi
-echo '  + Live Onboard defaults: bottom dock, full screen width, initially hidden.'
+echo '  + Live keyboard: osm-keyboard integration.'
 
 # COMPLETE PREBUILT USER TEMPLATE — DO NOT REMOVE
 # The reference AlternixDE installer creates assets in $TARGET_HOME,
@@ -1826,72 +1813,19 @@ exec dbus-launch --exit-with-session /usr/local/bin/alternix-live-desktop
 LIVEEOF
 chmod +x config/includes.chroot/usr/local/bin/alternix-live-session
 
-# The live session starts with its OWN screen dimensions, not those of
-# the machine on which the ISO was built. Onboard's dock-expand=true
-# handles edge-to-edge width automatically; dock-height is recalculated
-# from the current XRandR output (30% of the display height in each
-# orientation). Only live-preview uses this; the target install retains
-# its own settings from installer/onboard-defaults.sh.
+# The Live session uses the same osm-keyboard integration as the installed
+# desktop. No legacy GSettings schema or display-specific dock sizing is
+# needed here; the keyboard app manages its own presentation.
 cat > config/includes.chroot/usr/local/bin/alternix-live-desktop << 'LIVEKEYBOARDEOF'
 #!/bin/sh
 # Runs WITHIN dbus-launch and AFTER X is available, BEFORE Qtile autostart.
-# Don't let a missing/disconnected monitor prevent the desktop booting.
-if command -v gsettings >/dev/null 2>&1; then
-    gsettings set org.onboard start-minimized true 2>/dev/null || true
-    gsettings set org.onboard.window docking-enabled true 2>/dev/null || true
-    gsettings set org.onboard.window docking-edge bottom 2>/dev/null || true
-    gsettings set org.onboard.window.landscape dock-expand true 2>/dev/null || true
-    gsettings set org.onboard.window.portrait dock-expand true 2>/dev/null || true
-
-    # Prefer the primary connected monitor, then the first connected one.
-    # XRandR's Screen 0 size covers all monitors and is NOT appropriate.
-    if command -v xrandr >/dev/null 2>&1; then
-        mode=$(xrandr --current 2>/dev/null | awk '
-            $2 == "connected" {
-                for (i=3; i<=NF; i++) {
-                    if ($i ~ /^[0-9]+x[0-9]+\+[0-9]+\+[0-9]+$/) {
-                        split($i, a, "+")
-                        if ($3 == "primary") { print a[1]; found=1; exit }
-                        if (fallback == "") fallback=a[1]
-                        break
-                    }
-                }
-            }
-            END { if (!found && fallback != "") print fallback }
-        ')
-        case "$mode" in
-            *x*)
-                sw=${mode%x*}; sh=${mode#*x}
-                case "$sw:$sh" in
-                    *[!0-9:]*|:*|*:) ;;
-                    *)
-                        if [ "$sw" -ge 320 ] && [ "$sh" -ge 320 ]; then
-                            if [ "$sw" -gt "$sh" ]; then
-                                long=$sw; short=$sh
-                            else
-                                long=$sh; short=$sw
-                            fi
-                            landscape_height=$((short * 30 / 100))
-                            portrait_height=$((long * 30 / 100))
-                            gsettings set org.onboard.window.landscape dock-height "$landscape_height" 2>/dev/null || true
-                            gsettings set org.onboard.window.portrait dock-height "$portrait_height" 2>/dev/null || true
-                        fi
-                        ;;
-                esac
-                ;;
-        esac
-    fi
-fi
-
 # Apply the wallpaper after Qtile has acquired the X root window, not
 # before it starts (when Qtile can replace the root pixmap). The helper
 # uses the genuine osm-paper-restore command and is Live-mode only.
 ( /usr/local/bin/alternix-live-wallpaper \
     >> "$HOME/.cache/alternix-live-wallpaper.log" 2>&1 ) </dev/null &
 
-# Qtile's existing Onboard launcher remains in control. It may start
-# Onboard, but start-minimized ensures no keyboard obscures the wallpaper
-# until the user opens it from the taskbar/launcher.
+# Qtile and its normal osm-keyboard integration remain in control.
 exec /opt/alternix-live/qtile_venv/bin/qtile start
 LIVEKEYBOARDEOF
 chmod +x config/includes.chroot/usr/local/bin/alternix-live-desktop
