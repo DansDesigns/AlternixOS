@@ -30,7 +30,7 @@ GNU/Linux, designed as the foundation for the
 
 ### 1. Get the ISO
 
-Either download a release ISO ([here](https://github.com/DansDesigns/AlternixOS/releases)), or build it yourself (see *Building the ISO*).
+Either download a release ISO ([here](https://drive.google.com/drive/folders/109SBbISHLCJQAf5Mm08knZuKCB6jOaT3?usp=sharing)), or build it yourself (see *Building the ISO*).
 
 ### 2. Write it to a USB stick
 
