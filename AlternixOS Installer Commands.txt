@@ -3,7 +3,8 @@
 # to change the location of the folder, change the line:
 # cp -r /mnt/[DRIVE]/[FOLDER/TO/PATH]/AlternixOS/alternix-installer-gui
 
-
+usb2 = 4-5mins to install
+usb3 = 
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # 1.
 # Type (or copy down to the "sudo bash build-iso.sh" command) the following lines into Debian WSL2:
@@ -42,9 +43,12 @@ cd ~/alternix-installer
 # x86_64 Build Command:
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+sudo bash build-iso.sh
+
 sudo env DEVUAN_MIRROR=https://ftp.fau.de/devuan/merged bash build-iso.sh
 
-sudo bash build-iso.sh
+
+sudo bash build-arm.sh
 
 
 
@@ -77,13 +81,20 @@ sudo bash build-arm.sh
 
 # net-install:
 
-cp ~/alternix-installer/alternix-net-install.iso /mnt/c/Users/dan/github/AlternixOS/alternix-net-install.iso
+cp ~/alternix-installer/alternix-net-install.iso /mnt/c/Users/dan/github/AlternixOS/Alternix-0.8.2-net.iso
 
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 # live-preview: 
 
-cp ~/alternix-installer/alternix-live-preview.iso /mnt/c/Users/dan/github/AlternixOS/alternix-live-preview.iso
+cp ~/alternix-installer/alternix-live-preview.iso /mnt/c/Users/dan/github/AlternixOS/Alternix-0.8.2-live.iso
+
+
+# ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+# ARM: 
+
+cp /home/dan/alternix-installer/alternix-cm4-arm64.img.xz  /mnt/c/Users/dan/github/AlternixOS/alternix-cm4-arm64.img.xz
 
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 # import working visor_x64.efi:
