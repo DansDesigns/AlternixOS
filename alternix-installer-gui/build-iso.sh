@@ -1283,7 +1283,8 @@ echo "  + Nala verified in bundled Live image: $(nala --version)"
 # A zero exit code alone is insufficient: check the essential desktop,
 # window manager and its applications before certifying the live image.
 for binary in /root/.qtile_venv/bin/qtile /usr/local/bin/osm-launcher \
-              /usr/local/bin/osm-settings /usr/local/bin/osm-files; do
+              /usr/local/bin/osm-settings /usr/local/bin/osm-files \
+              /usr/local/bin/visor.so; do
     if [ ! -x "$binary" ]; then
         echo "  x AlternixDE reports success but required binary is missing: $binary"
         tail -60 "$BUILD_LOG" 2>/dev/null || true
