@@ -86,9 +86,12 @@ WITH_WAVESHARE_625="${WITH_WAVESHARE_625:-1}"
 WAVESHARE_HDMI_CONNECTOR="${WAVESHARE_HDMI_CONNECTOR:-HDMI-A-1}"
 WAVESHARE_EDID_NAME="waveshare-625-720x1560.bin"
 WAVESHARE_EDID_FIRMWARE="edid/${WAVESHARE_EDID_NAME}"
-# Non-Pi DRM boards use the generated EDID preset. Raspberry Pi 3 keeps
-# the panel's own HDMI EDID and only forces its single HDMI connector on.
-WAVESHARE_KMS_ARGS="drm.edid_firmware=${WAVESHARE_HDMI_CONNECTOR}:${WAVESHARE_EDID_FIRMWARE} video=${WAVESHARE_HDMI_CONNECTOR}:D"
+# Raspberry Pi firmware profiles use the panel's own HDMI EDID; do not
+# force the synthetic EDID preset on their VC4/KMS path. Non-Pi U-Boot
+# profiles retain the generated EDID fallback because they do not use
+# raspi-firmware's HDMI timing handoff.
+WAVESHARE_PI_ARGS="video=${WAVESHARE_HDMI_CONNECTOR}:D consoleblank=0"
+WAVESHARE_KMS_ARGS="drm.edid_firmware=${WAVESHARE_HDMI_CONNECTOR}:${WAVESHARE_EDID_FIRMWARE} video=${WAVESHARE_HDMI_CONNECTOR}:D consoleblank=0"
 ALT_SRC=""
 ALT_CHECKOUT=""
 BOOT_SIZE_MIB=512
@@ -425,9 +428,10 @@ board_catalogue() {
  14  radxa-rock-pi4    Radxa ROCK Pi 4A (RK3399)            [U-Boot / Rockchip]
  15  radxa-rock-4se    Radxa ROCK 4 SE (RK3399)             [U-Boot / Rockchip]
  16  radxa-other       Other Radxa / ROCK boards            [NEEDS board profile]
- 17  waveshare-cm4     Waveshare CM4 carrier + CM4 module   [Pi firmware]*
+ 17  waveshare-cm4     Generic Waveshare CM4 carrier        [Pi firmware]*
  18  waveshare-other   Other Waveshare SBC/carrier          [NEEDS board profile]
  19  other             New / other ARM64 SBC                [NEEDS board profile]
+ 20  waveshare-cm4-nano-b  Waveshare CM4-NANO-B carrier       [Pi firmware; prototype only]
 
  * Waveshare carrier-specific peripherals may need overlays/drivers.
    This uses the standard CM4 boot path, NOT an unverified carrier DTB.
@@ -478,7 +482,11 @@ select_board() {
             BOARD_ID=radxa-rock-4se; BOARD_NAME="Radxa ROCK 4 SE"; BOOT_SCHEME=rockchip
             UBOOT_VARIANT=rock-4se-rk3399; UBOOT_PACKAGE=u-boot-rockchip
             BOARD_DTB=rk3399-rock-4se.dtb ;;
-        17|waveshare-cm4) BOARD_ID=waveshare-cm4; BOARD_NAME="Waveshare CM4 carrier"; BOOT_SCHEME=pi ;;
+        17|waveshare-cm4) BOARD_ID=waveshare-cm4; BOARD_NAME="Generic Waveshare CM4 carrier"; BOOT_SCHEME=pi ;;
+        20|waveshare-cm4-nano-b)
+            BOARD_ID=waveshare-cm4-nano-b
+            BOARD_NAME="Waveshare CM4-NANO-B (prototype carrier)"
+            BOOT_SCHEME=pi ;;
         10|bpi-other|13|opi-other|16|radxa-other|18|waveshare-other|19|other)
             _die "This model needs an exact SoC, bootloader layout, DTB and kernel profile. No reliable generic image is possible yet. See supported board IDs with --list-boards." ;;
         *) _die "Unknown board '$choice'. Use --list-boards for valid IDs." ;;
@@ -489,6 +497,20 @@ select_board() {
     if [[ "$WITH_WAVESHARE_625" == 1 ]]; then
         _info "Waveshare 6.25-inch HDMI touchscreen: 720x1560, DRM output ${WAVESHARE_HDMI_CONNECTOR}"
     fi
+}
+
+# Keep all CM4 carrier profiles on the same boot/DTB/KMS path, while allowing
+# carrier-specific USB setup to remain isolated. The Nano Base Board B is a
+# prototype carrier and must not inherit the GPi/generic-IO-board OTG setting.
+is_cm4_family_board() {
+    case "${BOARD_ID:-}" in
+        cm4|cm4s|waveshare-cm4|waveshare-cm4-nano-b) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_waveshare_cm4_nano_b() {
+    [[ "${BOARD_ID:-}" == waveshare-cm4-nano-b ]]
 }
 
 # Convert an already-installed host key into a safely scoped APT key for
@@ -716,21 +738,14 @@ EOF
 # first time it generates config.txt.
 #
 # CM4 BOOT FIX — DO NOT REMOVE
-# The mainline kernel's device tree for the CM4 is named differently
-# from the file the Pi bootloader looks for, so a CM4 will not boot
-# unless told which one to load. Debian's Raspberry Pi team handles it
-# the same way.
-#
-# CM4 USB — DO NOT REMOVE
-# The CM4 keeps its USB controller switched off by default to save
-# power. Without otg_mode=1 a keyboard on the IO board does nothing.
-#
-# The trailing [all] closes the [cm4] section, so anything appended
-# after this block applies to every board rather than only the CM4.
+# Keep CM4 board profiles grouped for the standard CM4 DTB/boot path.
+# USB controller setup is carrier-specific: generic/GPi CM4 uses otg_mode=1,
+# while Waveshare CM4-NANO-B uses dtoverlay=dwc2,dr_mode=host.
 # Waveshare 6.25-inch, 720x1560 portrait HDMI touchscreen (Waveshare wiki).
 # The following firmware timing parameters are the panel vendor's exact mode.
-# Current full-KMS profiles use the generated DRM EDID; this helper remains
-# available for firmware timing fallback on profiles that explicitly need it.
+# Append them to raspi-firmware-custom before package installation so the
+# first generated config.txt already contains the Waveshare mode. A later
+# boot-partition check also repairs omissions as a defensive fallback.
 write_waveshare_pi_timings() {  # append to a Raspberry Pi config fragment
     [[ "$WITH_WAVESHARE_625" == 1 ]] || return 0
     cat >> "$1" <<'WAVESHARE_PI_TIMINGS'
@@ -739,6 +754,7 @@ write_waveshare_pi_timings() {  # append to a Raspberry Pi config fragment
 hdmi_group=2
 hdmi_mode=87
 hdmi_force_hotplug=1
+hdmi_blanking=0
 max_framebuffer_width=720
 max_framebuffer_height=1560
 hdmi_timings=720 0 22 10 78 1560 0 13 3 13 0 0 0 57 0 75000000 0
@@ -746,8 +762,9 @@ WAVESHARE_PI_TIMINGS
 }
 
 # Create a standard 128-byte EDID with ONE preferred detailed timing that
-# matches the exact Waveshare 75 MHz timing. Linux DRM (not Pi firmware)
-# consumes this on the Pi's full VC4 KMS driver and on Orange Pi/Radxa.
+# matches the exact Waveshare 75 MHz timing. This fallback is for non-Pi
+# Orange Pi/Radxa U-Boot profiles. Raspberry Pi VC4/KMS must read the actual
+# panel EDID over HDMI instead of forcing this synthetic preset.
 # EDID is embedded in initramfs for early KMS and retained across kernel updates.
 install_waveshare_edid() {  # root filesystem directory
     [[ "$WITH_WAVESHARE_625" == 1 ]] || return 0
@@ -781,7 +798,7 @@ dtd[11] = ((hfp >> 8) << 6) | ((hsw >> 8) << 4) | ((vfp >> 4) << 2) | (vsw >> 4)
 # Physical illuminated area from the saved Waveshare manual: 66.6 x 144.18 mm.
 dtd[12:15] = bytes((67, 144, 0))
 dtd[15:17] = bytes((0, 0))
-dtd[17] = 0x18  # Progressive, digital separate sync, -HSync -VSync
+dtd[17] = 0x10  # Progressive, separate sync, negative HSync and VSync (both config.txt polarity flags are 0)
 
 edid = bytearray(128)
 edid[:8] = bytes.fromhex('00 ff ff ff ff ff ff 00')
@@ -792,7 +809,11 @@ edid[10:12] = (0x0625).to_bytes(2, 'little')
 edid[12:16] = (1).to_bytes(4, 'little')
 # Identify the generated sink as a digital HDMI-A display (EDID 1.4).
 edid[16:25] = bytes((1, 36, 1, 4, 0x82, 7, 14, 120, 0x0a))
-edid[25:35] = bytes.fromhex('ee 91 a3 54 4c 99 26 0f 50 54')
+# Standard D65 / Rec.709 fallback chromaticities. These are conventional
+# colourimetry values, NOT measured/calibrated primaries for this LCD panel.
+# Coordinates are rounded to 10-bit EDID precision; the final two bytes pack
+# each coordinate's low two bits (EDID byte order is MSBs first, then LSBs).
+edid[25:35] = bytes.fromhex('a3 54 4c 99 26 0f 50 54 ee 91')
 edid[35:38] = bytes(3)  # no established timings
 edid[38:54] = b'\x01\x01' * 8  # unused standard timings
 edid[54:72] = dtd
@@ -805,6 +826,8 @@ edid[126] = 0  # no extensions
 edid[127] = (-sum(edid[:127])) & 255
 assert sum(edid) % 256 == 0
 assert len(edid) == 128
+assert edid[25:35] == bytes.fromhex('a3 54 4c 99 26 0f 50 54 ee 91')
+assert edid[54 + 17] == 0x10
 out.write_bytes(edid)
 print('  Waveshare KMS EDID: 720x1560, 75.00 MHz, %.3f Hz' %
       (75000000 / ((hactive + hblank) * (vactive + vblank))))
@@ -825,53 +848,66 @@ WAVESHARE_INITRD_HOOK
 
 # raspi-firmware regenerates cmdline.txt on kernel updates, using this file.
 # Keep *all* kernel parameters on one line, and preserve the generator's
-# normal root=LABEL=... and console arguments.
+# normal root=LABEL=... and console arguments. Raspberry Pi boards must read
+# the panel's real HDMI EDID; do not put drm.edid_firmware= in this file.
 configure_waveshare_pi_cmdline() {
     [[ "$WITH_WAVESHARE_625" == 1 ]] || return 0
     local root="$1" extra="${1}/etc/default/raspi-extra-cmdline" existing=""
     [[ ! -s "$extra" ]] || existing="$(tr '\n' ' ' < "$extra")"
 
+    # Remove stale overrides first, regardless of board profile. This keeps
+    # old build fragments from silently reintroducing the synthetic EDID.
+    existing="$(printf '%s\n' "$existing" | sed -E \
+        -e 's/(^|[[:space:]])drm\.edid_firmware=[^[:space:]]+//g' \
+        -e 's/(^|[[:space:]])video=HDMI-A-[^[:space:]]+//g' \
+        -e 's/(^|[[:space:]])consoleblank=[^[:space:]]+//g')"
+
     case "$BOARD_ID" in
         rpi3|cm3|cm3plus)
-            # The panel has its own HDMI EDID. Do not replace it with our
-            # generated preset: force HDMI-A-1 on, then let VC4/KMS read the
-            # real sink EDID and select the mode it advertises. The separate
-            # hdmi_timings config.txt entries remain for firmware boot output.
+            # The firmware timing block remains in config.txt. KMS reads the
+            # display's own EDID and the DRM debug flag records mode selection.
             existing="$(printf '%s\n' "$existing" | sed -E \
-                -e 's/(^|[[:space:]])drm\.edid_firmware=[^[:space:]]+//g' \
-                -e 's/(^|[[:space:]])video=HDMI-A-[^[:space:]]+//g' \
                 -e 's/(^|[[:space:]])drm\.debug=[^[:space:]]+//g')"
-            printf '%s\n' "${existing} video=${WAVESHARE_HDMI_CONNECTOR}:D drm.debug=0x14" | xargs > "$extra"
+            printf '%s\n' "${existing} video=${WAVESHARE_HDMI_CONNECTOR}:D drm.debug=0x14 consoleblank=0" | xargs > "$extra"
             ;;
         *)
-            case " $existing " in
-              *" drm.edid_firmware="*) _warn 'Existing custom DRM EDID arguments found; replacing them for Waveshare.'
-                                        existing="$(printf '%s\n' "$existing" | sed -E 's/(^| )drm\.edid_firmware=[^ ]+//g; s/(^| )video=HDMI-A-[^ ]+//g')" ;;
-            esac
-            printf '%s\n' "${existing} ${WAVESHARE_KMS_ARGS}" | xargs > "$extra"
+            printf '%s\n' "${existing} ${WAVESHARE_PI_ARGS}" | xargs > "$extra"
             ;;
     esac
+
+    # Defensive cleanup for a pre-existing generated file. The firmware
+    # postinst will regenerate it from raspi-extra-cmdline during this build.
+    local generated="${root}/boot/firmware/cmdline.txt"
+    if [[ -f "$generated" ]]; then
+        sed -i -E \
+            -e 's#(^|[[:space:]])drm\.edid_firmware=[^[:space:]]+# #g' \
+            -e 's/[[:space:]]+/ /g; s/^ //; s/ $//' "$generated"
+    fi
 }
 
 write_raspi_custom() {   # $1 root directory
     mkdir -p "$1/etc/default"
     # Board-specific firmware directives must not leak between SBCs.
-    # Older builds always included a CM4 section even in a Pi 3 image,
-    # and the regeneration fallback could append it to config.txt again.
+    # All CM4 profiles use VC4 full KMS. The Nano Base Board B has a DWC2
+    # USB2 host port; unlike the GPi/generic CM4 profile it must not use
+    # otg_mode=1. Keep that exception local to this prototype carrier.
     case "$BOARD_ID" in
+        waveshare-cm4-nano-b)
+            cat > "$1/etc/default/raspi-firmware-custom" <<'EOF'
+[all]
+dtoverlay=vc4-kms-v3d
+dtoverlay=dwc2,dr_mode=host
+EOF
+            ;;
         cm4|cm4s|waveshare-cm4)
-            # The GPi Case 2 dock is not the official CM4 IO board. Let the
-            # Pi firmware select its standard bcm2711-rpi-cm4.dtb; only enable
-            # USB host mode here for the dock's USB keyboard/hub path.
             cat > "$1/etc/default/raspi-firmware-custom" <<'EOF'
 [cm4]
 otg_mode=1
 [all]
+dtoverlay=vc4-kms-v3d
 EOF
             ;;
         rpi3|cm3|cm3plus)
-            # Raspberry Pi 3 uses the supported full-KMS graphics stack.
-            # The Waveshare HDMI controller supplies its own EDID to VC4/KMS.
             cat > "$1/etc/default/raspi-firmware-custom" <<'EOF'
 [pi3]
 dtoverlay=vc4-kms-v3d,cma-128
@@ -880,10 +916,15 @@ EOF
             ;;
         *) printf '[all]\n' > "$1/etc/default/raspi-firmware-custom" ;;
     esac
-    # Keep Waveshare firmware timing in config.txt for early boot HDMI.
-    # Once Linux takes over, the Pi 3 KMS driver reads the panel's own EDID;
-    # other boards use the generated DRM EDID override.
+
+    # IMPORTANT: append the panel timings to the generator input BEFORE
+    # raspi-firmware is installed. Its postinst hook copies this fragment
+    # into the first generated config.txt. The post-install config.txt check
+    # below remains as a safeguard in case a firmware package regenerates or
+    # normalises the file unexpectedly.
+    write_waveshare_pi_timings "$1/etc/default/raspi-firmware-custom"
 }
+
 
 # Pi 3 FKMS reads the Waveshare mode from config.txt. Remove any stale
 # KMS-only arguments from both the generator input and generated cmdline.
@@ -926,7 +967,7 @@ verify_boot_partition() {   # $1 boot partition directory; returns 1 on failure
         rpi3) board_firmware=(bootcode.bin start.elf fixup.dat); board_dtb=bcm2837-rpi-3-b-plus.dtb ;;
         cm3|cm3plus) board_firmware=(bootcode.bin start.elf fixup.dat); board_dtb=bcm2837-rpi-cm3-io3.dtb ;;
         rpi4) board_firmware=(start4.elf fixup4.dat); board_dtb=bcm2711-rpi-4-b.dtb ;;
-        cm4|cm4s|waveshare-cm4) board_firmware=(start4.elf fixup4.dat); board_dtb=bcm2711-rpi-cm4.dtb ;;
+        cm4|cm4s|waveshare-cm4|waveshare-cm4-nano-b) board_firmware=(start4.elf fixup4.dat); board_dtb=bcm2711-rpi-cm4.dtb ;;
         *) _err "No verification rules for Raspberry Pi board: ${BOARD_ID}"; return 1 ;;
     esac
     for f in config.txt cmdline.txt "$board_dtb" "${board_firmware[@]}"; do
@@ -941,13 +982,21 @@ verify_boot_partition() {   # $1 boot partition directory; returns 1 on failure
     if [[ -z "$i" ]]; then missing+=("initramfs line in config.txt")
     elif [[ ! -f "${b}/${i}" ]]; then missing+=("initramfs file ${i}"); fi
 
-    if [[ "$BOARD_ID" == cm4 || "$BOARD_ID" == cm4s || "$BOARD_ID" == waveshare-cm4 ]]; then
+    if is_cm4_family_board; then
         if grep -Eq '^[[:space:]]*device_tree=bcm2711-rpi-cm4-io\.dtb' "${b}/config.txt" 2>/dev/null; then
             missing+=("forced official CM4 IO-board device_tree must be absent")
         fi
-        grep -q 'otg_mode=1' "${b}/config.txt" 2>/dev/null || missing+=("CM4 USB host otg_mode=1")
         grep -Eq '^dtoverlay=vc4-kms-v3d([,[:space:]]|$)' "${b}/config.txt" 2>/dev/null ||
             missing+=("CM4 full-KMS dtoverlay=vc4-kms-v3d")
+        if is_waveshare_cm4_nano_b; then
+            grep -Fq 'dtoverlay=dwc2,dr_mode=host' "${b}/config.txt" 2>/dev/null ||
+                missing+=("Nano Base Board B USB host dtoverlay=dwc2,dr_mode=host")
+            ! grep -Eq '^[[:space:]]*otg_mode=1([[:space:]]|$)' "${b}/config.txt" 2>/dev/null ||
+                missing+=("Nano Base Board B must not contain otg_mode=1")
+        else
+            grep -q 'otg_mode=1' "${b}/config.txt" 2>/dev/null ||
+                missing+=("CM4 carrier USB host otg_mode=1")
+        fi
     fi
     grep -q 'arm_64bit=1' "${b}/config.txt" 2>/dev/null || missing+=("arm_64bit=1")
     grep -q 'root=LABEL=RASPIROOT' "${b}/cmdline.txt" 2>/dev/null || missing+=("root=LABEL=RASPIROOT in cmdline.txt")
@@ -1217,19 +1266,16 @@ install_kernel() {
     fi
 
     if [[ "$WITH_WAVESHARE_625" == 1 ]]; then
-        if [[ "$BOARD_ID" == rpi3 || "$BOARD_ID" == cm3 ||
-              "$BOARD_ID" == cm3plus ]]; then
-            # Pi 3: use the display's own HDMI EDID; only force the port on.
-            # Synthetic EDID is retained for the other boards' KMS path.
+        if [[ "$BOOT_SCHEME" == pi ]]; then
+            # All Raspberry Pi firmware profiles use the panel's native HDMI
+            # EDID under VC4/KMS. The generated Alternix EDID is not installed
+            # into the Pi initramfs and is never added to Raspberry Pi cmdline.
             configure_waveshare_pi_cmdline "$MNT"
         else
+            # Orange Pi/Radxa U-Boot profiles have no raspi-firmware timing
+            # handoff; retain the generated EDID preset on those paths.
             install_waveshare_edid "$MNT"
-            if [[ "$BOOT_SCHEME" == pi ]]; then
-                configure_waveshare_pi_cmdline "$MNT"
-            else
-                # The non-Pi bootloader reads extlinux.conf, not RPi config.txt.
-                WAVESHARE_UBOOT_ARGS="$WAVESHARE_KMS_ARGS"
-            fi
+            WAVESHARE_UBOOT_ARGS="$WAVESHARE_KMS_ARGS"
         fi
     fi
     if [[ "$BOOT_SCHEME" == pi ]]; then set_rootpart "$MNT"; fi
@@ -1239,10 +1285,11 @@ install_kernel() {
     local kver
     kver=$(ls "${MNT}/lib/modules" 2>/dev/null | sort -V | tail -1)
     [[ -n "$kver" ]] || _die "No kernel modules found; linux-image-arm64 did not install"
-    # CM4 GPi Case 2 dock: stage USB host/HID/storage modules in initramfs
-    # where the kernel ships them as modules. Built-in drivers need no entry.
-    if [[ "$WITH_WAVESHARE_625" == 1 ]] &&
-       [[ "$BOARD_ID" == rpi3 || "$BOARD_ID" == cm3 || "$BOARD_ID" == cm3plus ]]; then
+    # The Waveshare 6.25-inch capacitive touch controller is a USB HID
+    # multitouch device. Stage the HID stack for every supported board profile
+    # using this display; board-specific USB host controller setup is handled
+    # separately below. Built-in drivers do not need an initramfs entry.
+    if [[ "$WITH_WAVESHARE_625" == 1 ]]; then
         local input_module input_file input_path
         for input_module in usbhid hid_generic hid_multitouch; do
             input_file="${input_module//_/-}"
@@ -1254,16 +1301,15 @@ install_kernel() {
                     printf '%s\n' "$input_module" >> "${MNT}/etc/initramfs-tools/modules"
             elif ! grep -Eq "/(${input_module}|${input_file})\.ko" \
                 "${MNT}/lib/modules/$kver/modules.builtin" 2>/dev/null; then
-                _die "Pi 3 kernel is missing USB touchscreen HID driver ${input_module}"
+                _die "Kernel ${kver} is missing USB touchscreen HID driver ${input_module}"
             fi
         done
-        _chroot depmod -a "$kver" || _die 'Could not index Pi 3 USB touchscreen drivers'
+        _chroot depmod -a "$kver" || _die 'Could not index USB touchscreen HID drivers'
         _chroot update-initramfs -u -k "$kver" ||
-            _die 'Could not regenerate the Pi 3 USB touchscreen initramfs'
+            _die 'Could not regenerate the USB touchscreen HID initramfs'
     fi
 
-    if [[ "$BOARD_ID" == rpi4 || "$BOARD_ID" == cm4 ||
-          "$BOARD_ID" == cm4s || "$BOARD_ID" == waveshare-cm4 ]]; then
+    if [[ "$BOARD_ID" == rpi4 ]] || is_cm4_family_board; then
         local kms_module kms_path
         for kms_module in vc4 v3d; do
             kms_path=$(find "${MNT}/lib/modules/$kver" -type f \
@@ -1281,10 +1327,19 @@ install_kernel() {
             _die 'Could not regenerate the Raspberry Pi KMS initramfs'
     fi
 
-    if [[ "$BOARD_ID" == cm4 || "$BOARD_ID" == cm4s ||
-          "$BOARD_ID" == waveshare-cm4 ]]; then
+    if [[ "$BOARD_ID" == rpi4 ]] || is_cm4_family_board; then
         local usb_module usb_path usb_file
-        for usb_module in xhci_hcd xhci_pci usbhid hid_generic hid_multitouch usb_storage uas; do
+        local -a pi_usb_modules
+        if is_waveshare_cm4_nano_b; then
+            # CM4-NANO-B exposes the CM4 DWC2 USB2 controller in host mode.
+            # xHCI is not the controller used by this carrier's USB2 port.
+            pi_usb_modules=(dwc2 usb_storage uas)
+        else
+            # Raspberry Pi 4 and the generic CM4 carriers in this catalog use
+            # the PCIe/VL805 xHCI host path. HID is staged by the common block.
+            pi_usb_modules=(xhci_hcd xhci_pci usb_storage uas)
+        fi
+        for usb_module in "${pi_usb_modules[@]}"; do
             usb_file="${usb_module//_/-}"
             usb_path=$(find "${MNT}/lib/modules/$kver" -type f \
                 \( -name "${usb_module}.ko" -o -name "${usb_module}.ko.*" \
@@ -1297,23 +1352,22 @@ install_kernel() {
                 _info "CM4 USB driver ${usb_module} is built into the kernel."
             else
                 case "$usb_module" in
-                    xhci_hcd|xhci_pci|usbhid|hid_generic|hid_multitouch)
-                        _die "CM4 kernel is missing required USB host/HID driver ${usb_module}; GPi Case 2 keyboard/touch input cannot be guaranteed." ;;
+                    dwc2|xhci_hcd|xhci_pci)
+                        _die "Raspberry Pi kernel is missing required USB host driver ${usb_module}; USB keyboard/touch input cannot be guaranteed." ;;
                     *)
-                        _warn "CM4 kernel does not expose optional storage driver ${usb_module}; verify USB mass-storage support on the GPi dock."
+                        _warn "Raspberry Pi kernel does not expose optional storage driver ${usb_module}; verify USB mass-storage support on this carrier."
                         ;;
                 esac
             fi
         done
-        _chroot depmod -a "$kver" || _die 'Could not index CM4 USB/HID kernel modules'
+        _chroot depmod -a "$kver" || _die 'Could not index Raspberry Pi USB host modules'
         _chroot update-initramfs -u -k "$kver" ||
-            _die 'Could not regenerate the CM4 USB/HID initramfs'
+            _die 'Could not regenerate the Raspberry Pi USB host initramfs'
     fi
 
-    if [[ "$WITH_WAVESHARE_625" == 1 ]] &&
-       [[ "$BOARD_ID" != rpi3 && "$BOARD_ID" != cm3 && "$BOARD_ID" != cm3plus ]]; then
-        # Other board profiles use our DRM EDID preset; Pi 3 reads the
-        # Waveshare controller's real EDID over HDMI instead.
+    if [[ "$WITH_WAVESHARE_625" == 1 && "$BOOT_SCHEME" != pi ]]; then
+        # Only non-Pi U-Boot profiles carry Alternix's generated EDID preset.
+        # Raspberry Pi profiles intentionally use the physical panel EDID.
         _chroot update-initramfs -u -k "$kver" ||
             _die "Could not embed the Waveshare EDID into kernel ${kver} initramfs"
         _chroot lsinitramfs "/boot/initrd.img-${kver}" | \
@@ -1355,8 +1409,7 @@ install_kernel() {
     # bcm2711-rpi-cm4-io.dtb. The Pi firmware boot path used here expects the
     # legacy firmware filename bcm2711-rpi-cm4.dtb, so stage that alias
     # explicitly rather than relying on raspi-firmware's postinst hook to do it.
-    if [[ "$BOARD_ID" == cm4 || "$BOARD_ID" == cm4s ||
-          "$BOARD_ID" == waveshare-cm4 ]]; then
+    if is_cm4_family_board; then
         local cm4_dtb_source="" cm4_dtb_candidate
         if [[ ! -s "${MNT}/boot/firmware/bcm2711-rpi-cm4.dtb" ]]; then
             if [[ "$BOARD_ID" == cm4s ]]; then
@@ -1396,23 +1449,29 @@ install_kernel() {
     # device_tree or USB setting to a Raspberry Pi 3B+ image.
     local cfg="${MNT}/boot/firmware/config.txt"
     if [[ -f "$cfg" ]]; then
-        if [[ "$BOARD_ID" == cm4 || "$BOARD_ID" == cm4s ||
-              "$BOARD_ID" == waveshare-cm4 ]] &&
+        if is_cm4_family_board && ! is_waveshare_cm4_nano_b &&
            ! grep -Fq 'otg_mode=1' "$cfg"; then
-            _warn 'raspi-firmware omitted CM4 USB host configuration; adding otg_mode only.'
+            _warn 'raspi-firmware omitted generic CM4 USB host configuration; adding otg_mode=1.'
             printf '\n[cm4]\notg_mode=1\n[all]\n' >> "$cfg"
         fi
-        if [[ "$BOARD_ID" == cm4 || "$BOARD_ID" == cm4s ||
-              "$BOARD_ID" == waveshare-cm4 ]] &&
+        if is_waveshare_cm4_nano_b && grep -Fq 'otg_mode=1' "$cfg"; then
+            _warn 'Removing generic otg_mode=1 from the Nano Base Board B profile.'
+            sed -i '/^[[:space:]]*otg_mode=1[[:space:]]*$/d' "$cfg"
+        fi
+        if is_cm4_family_board &&
            ! grep -Eq '^dtoverlay=vc4-kms-v3d([,[:space:]]|$)' "$cfg"; then
             _warn 'raspi-firmware omitted CM4 full-KMS overlay; adding the generic VC4 KMS overlay.'
             printf '\n[all]\ndtoverlay=vc4-kms-v3d\n' >> "$cfg"
         fi
-        if [[ "$BOARD_ID" == cm4 || "$BOARD_ID" == cm4s ||
-              "$BOARD_ID" == waveshare-cm4 ]] &&
+        if is_cm4_family_board &&
            grep -Fq 'device_tree=bcm2711-rpi-cm4-io.dtb' "$cfg"; then
             _warn 'Removing forced official CM4 IO-board DTB; using the standard CM4 device tree.'
             sed -i '/^[[:space:]]*device_tree=bcm2711-rpi-cm4-io\.dtb[[:space:]]*$/d' "$cfg"
+        fi
+        if is_waveshare_cm4_nano_b &&
+           ! grep -Fq 'dtoverlay=dwc2,dr_mode=host' "$cfg"; then
+            _warn 'raspi-firmware omitted the Nano Base Board B DWC2 host overlay; adding it.'
+            printf '\n[all]\ndtoverlay=dwc2,dr_mode=host\n' >> "$cfg"
         fi
         if [[ "$WITH_WAVESHARE_625" == 1 ]] &&
            [[ "$BOARD_ID" == rpi3 || "$BOARD_ID" == cm3 ||
@@ -1447,10 +1506,11 @@ PI3_WAVESHARE_KMS
         fi
         # Apply the panel maker's exact firmware timing on Pi 3 as well as
         # the other Pi boards. This brings up HDMI during early firmware boot;
-        # Linux full KMS subsequently selects the matching forced DRM EDID.
+        # Linux full KMS then reads the panel's own HDMI EDID (no synthetic
+        # drm.edid_firmware override is placed on Raspberry Pi cmdline).
         local waveshare_line
         local -a waveshare_pi_lines=(
-            'hdmi_group=2' 'hdmi_mode=87' 'hdmi_force_hotplug=1'
+            'hdmi_group=2' 'hdmi_mode=87' 'hdmi_force_hotplug=1' 'hdmi_blanking=0'
             'max_framebuffer_width=720' 'max_framebuffer_height=1560'
             'hdmi_timings=720 0 22 10 78 1560 0 13 3 13 0 0 0 57 0 75000000 0'
         )
@@ -1483,9 +1543,9 @@ PI3_WAVESHARE_KMS
             grep -Fq 'drm.debug=0x14' "${MNT}/boot/firmware/cmdline.txt" ||
                 _die 'Pi 3 DRM mode-selection diagnostics are missing from cmdline.txt'
         else
-            grep -Fq "drm.edid_firmware=${WAVESHARE_HDMI_CONNECTOR}:${WAVESHARE_EDID_FIRMWARE}" \
+            ! grep -Eq '(^|[[:space:]])drm\.edid_firmware=' \
                 "${MNT}/boot/firmware/cmdline.txt" ||
-                _die 'Waveshare KMS EDID is missing from the generated Pi cmdline.txt'
+                _die 'Raspberry Pi profiles must use the panel EDID; synthetic drm.edid_firmware override found in cmdline.txt'
             grep -Fq "video=${WAVESHARE_HDMI_CONNECTOR}:D" \
                 "${MNT}/boot/firmware/cmdline.txt" ||
                 _die 'Waveshare HDMI connector is not forced on in the generated Pi cmdline.txt'
@@ -1494,6 +1554,12 @@ PI3_WAVESHARE_KMS
 
     verify_boot_partition "${MNT}/boot/firmware" || \
         _die "The boot partition is incomplete. The image would not boot."
+    if [[ "$WITH_WAVESHARE_625" == 1 && "$BOOT_SCHEME" == pi ]]; then
+        [[ ! -e "${MNT}/lib/firmware/edid/${WAVESHARE_EDID_NAME}" ]] ||
+            _die 'Raspberry Pi profiles must use the panel EDID; synthetic Waveshare EDID must not be installed'
+        [[ ! -e "${MNT}/etc/initramfs-tools/hooks/alternix-waveshare-edid" ]] ||
+            _die 'Raspberry Pi profiles must not install the synthetic Waveshare EDID initramfs hook'
+    fi
     if [[ "$WITH_WAVESHARE_625" == 1 ]] &&
        [[ "$BOARD_ID" == rpi3 || "$BOARD_ID" == cm3 ||
           "$BOARD_ID" == cm3plus ]] && [[ "$WITH_XLIBRE" == 1 ]]; then
@@ -1501,8 +1567,6 @@ PI3_WAVESHARE_KMS
             _die 'Pi 3 full-KMS overlay missing from the generated config.txt'
         ! grep -Eq '^dtoverlay=vc4-fkms-v3d(,|$)' "$cfg" || \
             _die 'Pi 3 config.txt still enables unsupported FKMS'
-        [[ ! -e "${MNT}/lib/firmware/edid/${WAVESHARE_EDID_NAME}" ]] ||
-            _die 'Pi 3 should use the panel EDID and must not install a competing synthetic Waveshare EDID'
         [[ -s "${MNT}/boot/firmware/overlays/vc4-kms-v3d.dtbo" ]] ||
             _die 'Pi 3 VC4 KMS overlay is missing from the boot partition'
     fi
@@ -2232,9 +2296,38 @@ ALT_UNIFIED_THEME_USER_CONFIG
 
     # Same initial X11 input/rotation restoration as the x86 installer,
     # but Qtile is system-installed rather than duplicated in every home.
+    mkdir -p "${MNT}/etc/alternix"
+    if [[ "$WITH_WAVESHARE_625" == 1 ]]; then
+        : > "${MNT}/etc/alternix/waveshare-625-enabled"
+    else
+        rm -f "${MNT}/etc/alternix/waveshare-625-enabled"
+    fi
     cat > "${MNT}/etc/skel/.xinitrc" <<'EOF'
 #!/bin/sh
 [ ! -s "$HOME/.Xresources" ] || xrdb -merge "$HOME/.Xresources"
+# The Waveshare panel is an embedded display, not a desktop monitor that
+# should enter X11 DPMS standby. Disable X screen blanking/DPMS before Qtile.
+if [ -e /etc/alternix/waveshare-625-enabled ]; then
+    mkdir -p "$HOME/.cache/Alternix"
+    if command -v xset >/dev/null 2>&1; then
+        xset s off >/dev/null 2>&1 || :
+        xset s noblank >/dev/null 2>&1 || :
+        xset -dpms >/dev/null 2>&1 || :
+        xset q > "$HOME/.cache/Alternix/waveshare-xset.log" 2>&1 || :
+    fi
+    if command -v xrandr >/dev/null 2>&1; then
+        # Preserve the real output/modes/transform for diagnosing any Qtile
+        # placement offset. Do not force a mode or rotation without this data.
+        xrandr --verbose > "$HOME/.cache/Alternix/waveshare-xrandr.log" 2>&1 || :
+    fi
+    if command -v xinput >/dev/null 2>&1; then
+        xinput --list --short > "$HOME/.cache/Alternix/waveshare-xinput.log" 2>&1 || :
+    fi
+    # Alternix's optional auto-rotation hook runs shortly after the session
+    # starts. Capture the resulting geometry as well as the initial geometry.
+    (sleep 5; xrandr --verbose > "$HOME/.cache/Alternix/waveshare-xrandr-after-startup.log" 2>&1 || :; \
+     xinput --list --short > "$HOME/.cache/Alternix/waveshare-xinput-after-startup.log" 2>&1 || :) &
+fi
 ALT_INPUT_LOGIN_DIR="$HOME/.config/Alternix/scripts"
 if [ -s "$HOME/.config/Alternix/stylus.conf" ] && \
    [ -x "$ALT_INPUT_LOGIN_DIR/alternix-stylus-apply.sh" ]; then
@@ -3838,45 +3931,87 @@ main() {
     configure_firstboot
     finalise
 
-    if [[ "$BOARD_ID" == cm4 || "$BOARD_ID" == cm4s ||
-          "$BOARD_ID" == waveshare-cm4 ]]; then
+    if is_cm4_family_board; then
         local notes="${SCRIPT_DIR}/alternix-${BOARD_ID}-flashing.txt"
-        cat > "$notes" <<EOF
+        if is_waveshare_cm4_nano_b; then
+            cat > "$notes" <<EOF
 AlternixOS ARM64 — ${BOARD_NAME}
 ================================
 
-This is one raw disk image for both CM4 Lite and CM4 eMMC modules.
-The image uses the RASPIFIRM and RASPIROOT partition labels; the builder
-does not flash module storage automatically.
+This profile is specifically for the Waveshare CM4-NANO-B prototype carrier.
+It keeps the Nano B USB host setup isolated from generic/final CM4 carrier
+profiles. The Waveshare 6.25-inch HDMI touchscreen is enabled by default.
 
-CM4 Lite (no eMMC)
------------------
-1. Write ${IMG##*/} to a microSD card with Raspberry Pi Imager, Rufus
-   in DD mode, or dd.
-2. Insert the card into the RetroFlag GPi Case 2 dock and boot.
+CM4 Lite (microSD)
+------------------
+1. Write ${IMG##*/} to a microSD card with Raspberry Pi Imager, Rufus in DD
+   mode, or dd.
+2. Set the Nano B BOOT switch to OFF (normal SD boot; Type-A USB host).
+3. Insert the microSD card and install the CM4 Lite module in the carrier.
+4. Connect the Nano B's mini-HDMI output to the LCD's HDMI input.
+5. Connect the LCD Touch USB cable to the Nano B USB-A host port.
+6. Power the Nano B from a stable 5V/2A supply. Ensure the LCD's USB Touch/
+   power connection can provide at least 5V/400mA at the panel.
 
 CM4 eMMC
 --------
-1. Connect the GPi dock's supported CM4 USB boot/recovery connection to
-   the host and put the dock/module into its USB boot mode using the
-   dock's hardware instructions.
+1. Set the Nano B BOOT switch to ON to route USB to the Type-C programming
+   interface, then connect it to the host and power the carrier as required.
 2. Run Raspberry Pi usbboot/rpiboot on the host so the module eMMC appears
    as a USB mass-storage device.
-3. Write this same image to the exposed eMMC device (select the device
-   carefully; this overwrites its contents).
-4. Disconnect USB, restore the dock's normal boot mode and power on.
+3. Write this same image to the exposed eMMC device (select it carefully;
+   this overwrites its contents).
+4. Disconnect the host, set BOOT back to OFF, and power on normally.
 
-The builder only creates the image. It does not invoke rpiboot or write
-to an attached SD/eMMC device. USB boot/recovery depends on the carrier
-exposing the CM4 USB boot path.
+The builder only creates the image. It does not invoke rpiboot or write to
+an attached SD/eMMC device.
 
-Hardware checks still required after flashing:
-- GPi Case 2 HDMI output and USB keyboard
-- Waveshare HDMI/KMS mode and USB touchscreen, if attached
-- USB host/HID detection in /var/log/alternix/boot-hardware.log
-- XLibre, Qtile, picom and AlternixDE session startup
+Hardware checks after flashing:
+- 6.25-inch HDMI output at 720x1560 and stable panel power
+- USB touchscreen/HID detection
+- USB host detection in /var/log/alternix/boot-hardware.log
+- XLibre/Qtile display geometry in ~/.cache/Alternix/waveshare-xrandr.log
+- X11 DPMS state in ~/.cache/Alternix/waveshare-xset.log
 EOF
-        _ok "CM4 Lite/eMMC flashing notes written: ${notes}"
+        else
+            cat > "$notes" <<EOF
+AlternixOS ARM64 — ${BOARD_NAME}
+================================
+
+This image targets a CM4-family module with a carrier-specific boot profile.
+The Waveshare 6.25-inch HDMI touchscreen is enabled by default. USB host
+wiring and recovery access depend on the actual carrier board.
+
+CM4 Lite (microSD)
+-----------------
+1. Write ${IMG##*/} to a microSD card with Raspberry Pi Imager, Rufus in DD
+   mode, or dd.
+2. Insert the card into the carrier's microSD slot and boot with the carrier
+   configured for normal SD boot.
+
+CM4 eMMC
+--------
+1. Use the carrier's documented USB boot/recovery method to expose the CM4
+   eMMC to the host (where that carrier supports USB boot).
+2. Run Raspberry Pi usbboot/rpiboot on the host so the module eMMC appears
+   as a USB mass-storage device.
+3. Write this same image to the exposed eMMC device (select it carefully;
+   this overwrites its contents).
+4. Restore the carrier's normal boot mode and power on.
+
+The builder only creates the image. It does not invoke rpiboot or write to
+an attached SD/eMMC device. Carrier-specific USB host/recovery wiring must
+be checked against that carrier's hardware documentation.
+
+Hardware checks after flashing:
+- Carrier HDMI output and USB host/HID detection
+- Waveshare 6.25-inch HDMI mode and USB touchscreen
+- /var/log/alternix/boot-hardware.log
+- XLibre/Qtile display geometry in ~/.cache/Alternix/waveshare-xrandr.log
+- X11 DPMS state in ~/.cache/Alternix/waveshare-xset.log
+EOF
+        fi
+        _ok "CM4 flashing notes written: ${notes}"
     fi
 
     echo ""
@@ -3886,7 +4021,7 @@ EOF
     echo "  Write it with Raspberry Pi Imager (\"Use custom\"), Rufus,"
     echo "  or:  xzcat ${IMG} | sudo dd of=/dev/sdX bs=4M status=progress"
     echo ""
-    if [[ "$BOARD_ID" == cm4 || "$BOARD_ID" == cm4s || "$BOARD_ID" == waveshare-cm4 ]]; then
+    if is_cm4_family_board; then
         echo "  CM4 Lite: microSD; CM4 eMMC: USB boot/recovery + rpiboot (see flashing notes)."
         echo "  No eMMC flashing is performed by the builder."
     elif [[ "$BOOT_SCHEME" == pi ]]; then
