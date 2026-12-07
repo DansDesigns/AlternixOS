@@ -2518,35 +2518,110 @@ if settings["enabled"] and settings["start_on_boot"]:
 ALT_ROUNDED_AUTOSTART
     chmod 0755 "${MNT}/usr/local/bin/alternix-rounded-corners-autostart"
 
-    # The current repository config contains the intended startup services,
-    # but the launcher Popen call is a single string ("osm-launcher --daemon")
-    # and therefore attempts to execute a file containing a space. Correct
-    # that call in the installed copy only, then add the keyboard's startup_once
-    # hook exactly as the x86 installer does. The source checkout is untouched.
+    # Make the OSM service startup resilient on SBCs. A missing optional
+    # dependency (notably Touchégg on images where it could not be installed)
+    # must not abort the Qtile hook before the OSM daemons are started.
     local qtile_config="${MNT}/etc/skel/.config/qtile/config.py"
     python3 - "$qtile_config" <<'ALT_QTILE_ARM_PATCH'
 import ast
+import re
 from pathlib import Path
 import sys
 
 path = Path(sys.argv[1])
 source = path.read_text(encoding="utf-8")
-source = source.replace(
-    "subprocess.Popen(['osm-launcher --daemon'])",
-    "subprocess.Popen(['/usr/local/bin/osm-launcher', '--daemon'])",
+
+# Keep this helper in the installed configuration even when an older
+# AlternixDE source ZIP has the original unguarded Popen calls.
+helper = r"""
+def _alternix_autostart_log(message):
+    try:
+        log_dir = os.path.expanduser("~/.cache/Alternix")
+        os.makedirs(log_dir, exist_ok=True)
+        with open(os.path.join(log_dir, "qtile-autostart.log"),
+                  "a", encoding="utf-8") as log:
+            log.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+
+
+def _alternix_start_service(*argv):
+    command = [str(part) for part in argv]
+    if not command:
+        return None
+    log_handle = None
+    try:
+        log_dir = os.path.expanduser("~/.cache/Alternix")
+        os.makedirs(log_dir, exist_ok=True)
+        log_handle = open(os.path.join(log_dir, "qtile-autostart.log"),
+                          "a", encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=log_handle if log_handle is not None else subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        _alternix_autostart_log(f"STARTED pid={process.pid} command={command!r}")
+        return process
+    except OSError as exc:
+        _alternix_autostart_log(f"FAILED command={command!r}: {exc}")
+        return None
+    finally:
+        if log_handle is not None:
+            try:
+                log_handle.close()
+            except OSError:
+                pass
+"""
+
+if "def _alternix_start_service(" not in source:
+    anchor = "###############\n## AutoStart ##\n###############"
+    if anchor in source:
+        source = source.replace(anchor, helper + "\n\n" + anchor, 1)
+    else:
+        raise SystemExit("Could not locate insertion point for safe OSM autostart helper")
+
+# Replace the complete OSM autostart function so that each daemon starts
+# independently, with split argv (never a command string containing spaces).
+pattern = re.compile(
+    r"(?m)^@hook\.subscribe\.(?:startup|startup_once)\s*\ndef autostart\(\):.*?(?=^@hook\.subscribe\.|\Z)",
+    re.S | re.M,
 )
+match = pattern.search(source)
+if not match:
+    raise SystemExit("Could not locate Qtile autostart() function")
+
+autostart = """@hook.subscribe.startup_once
+def autostart():
+    _alternix_start_service("osm-paper-restore")
+    _alternix_start_service("picom", "--config", "/etc/alternix/picom.conf", "-b")
+    _alternix_start_service("osm-lockd")
+    _alternix_start_service("osm-powerd")
+    _alternix_start_service("touchegg")
+    _alternix_start_service("osm-widgets")
+    _alternix_start_service("osm-notify")
+    _alternix_start_service("osm-status")
+    _alternix_start_service("osm-running")
+    _alternix_start_service("osm-launcher", "--daemon")
+    _alternix_start_service("osm-paper", "--daemon")
+
+
+"""
+source = source[:match.start()] + autostart + source[match.end():]
+
+# If the helper already existed in the source, ensure its logging is valid
+# and the startup hook still launches every OSM daemon.
 source = source.replace(
-    "subprocess.Popen(['picom', '-b'])",
-    "subprocess.Popen(['picom', '--config', '/etc/alternix/picom.conf', '-b'])",
+    '_alternix_start_service("picom", "-b")',
+    '_alternix_start_service("picom", "--config", "/etc/alternix/picom.conf", "-b")',
+    1,
 )
-# Qtile's startup hook runs again after a WM restart. startup_once keeps the
-# long-lived desktop daemons from being spawned a second time on that restart.
-startup_hook = "@hook.subscribe.startup\ndef autostart():"
-startup_once_hook = "@hook.subscribe.startup_once\ndef autostart():"
-if startup_hook in source:
-    source = source.replace(startup_hook, startup_once_hook, 1)
-elif startup_once_hook not in source:
-    raise SystemExit("Could not locate Qtile autostart() hook to make it restart-safe")
+ast.parse(source, filename=str(path))
+path.write_text(source, encoding="utf-8")
 start = "# --- AlternixOS osm-keyboard startup ---"
 end = "# --- End AlternixOS osm-keyboard startup ---"
 block = '''# --- AlternixOS osm-keyboard startup ---
@@ -3171,14 +3246,40 @@ ALT_DESKTOP_VALIDATE
             _die "Required Alternix Settings module is missing: ${required_bin}.so"
     done
     for required_bin in clock calendar moon-calendar tzolkin; do
-        [[ -s "${MNT}/usr/local/lib/alternix/widgets/${required_bin}.so" ]] ||
+        widget_module="${MNT}/usr/local/lib/alternix/widgets/${required_bin}.so"
+        [[ -s "$widget_module" ]] ||
             _die "Required Alternix widget module is missing: ${required_bin}.so"
+        command -v nm >/dev/null 2>&1 ||
+            _die 'binutils (nm) is required to validate Alternix widget plugin exports'
+        widget_symbols="$(nm -D --defined-only "$widget_module" 2>/dev/null)" ||
+            _die "Could not inspect exported symbols in ${required_bin}.so"
+        for symbol in osm_widget_info osm_widget_create osm_widget_config; do
+            grep -Eq "[[:space:]]${symbol}$" <<<"$widget_symbols" ||
+                _die "${required_bin}.so does not export required symbol ${symbol}"
+        done
+        widget_ldd=$(_chroot ldd "/usr/local/lib/alternix/widgets/${required_bin}.so" 2>&1) ||
+            _die "Could not inspect ARM64 shared-library dependencies for ${required_bin}.so: ${widget_ldd}"
+        if grep -q 'not found' <<<"$widget_ldd"; then
+            printf '%s\\n' "$widget_ldd" | grep 'not found' | sed 's/^/      /'
+            _die "Unresolved shared-library dependency for widget ${required_bin}.so"
+        fi
     done
-    for required_bin in osm-running osm-status osm-notify; do
-        grep -Eq "Popen\\(\\[['\"]${required_bin}['\"]\\]\\)" \
-            "${MNT}/etc/skel/.config/qtile/config.py" ||
-            _die "Qtile startup configuration does not launch ${required_bin}"
+    qtile_config="${MNT}/etc/skel/.config/qtile/config.py"
+    for required_bin in osm-widgets osm-notify osm-status osm-running; do
+        grep -Fq "_alternix_start_service(\\"${required_bin}\\")" "$qtile_config" ||
+            _die "Qtile startup configuration does not launch ${required_bin} independently"
     done
+    grep -Fq '_alternix_start_service("osm-launcher", "--daemon")' "$qtile_config" ||
+        _die 'Qtile startup configuration does not start the resident OSM launcher correctly'
+    grep -Fq '_alternix_start_service("touchegg")' "$qtile_config" ||
+        _die 'Qtile startup configuration is missing the optional Touchégg start attempt'
+    grep -Fq 'qtile-autostart.log' "$qtile_config" ||
+        _die 'Qtile OSM autostart failure logging is missing'
+    touchegg_config="${MNT}/etc/skel/.config/touchegg/touchegg.conf"
+    [[ -s "$touchegg_config" ]] ||
+        _die 'Touchégg gesture configuration was not copied into the default user profile'
+    grep -Fq '<keys>a</keys>' "$touchegg_config" ||
+        _die 'Three-finger swipe-up is not mapped to Qtile Super+A (OSM launcher)'
     grep -Fq "osm-keyboard" "${MNT}/etc/skel/.config/qtile/config.py" ||
         _die 'Qtile on-screen keyboard startup hook is missing'
     grep -Fq "alternix-first-login-flow" "${MNT}/etc/skel/.config/qtile/config.py" ||
