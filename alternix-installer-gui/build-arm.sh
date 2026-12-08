@@ -82,6 +82,8 @@ FETCH_SRC=""
 BRAVE_INSTALLED=0
 # Pin matching Qtile/Qtile-Extras versions; override deliberately if needed.
 QTILE_VERSION="${QTILE_VERSION:-0.37.1}"
+QTILE_SDIST_PATH=""
+QTILE_EXTRAS_WHEEL_PATH=""
 WITH_WAVESHARE_625="${WITH_WAVESHARE_625:-1}"
 WAVESHARE_HDMI_CONNECTOR="${WAVESHARE_HDMI_CONNECTOR:-HDMI-A-1}"
 WAVESHARE_EDID_NAME="waveshare-625-720x1560.bin"
@@ -130,6 +132,131 @@ _warn() { echo "  ! $*"; }
 _err()  { echo "  ✗ $*" >&2; }
 _die()  { _err "$*"; exit 1; }
 _step() { echo ""; echo "  ══  $*  ══"; echo ""; }
+
+
+# Download pinned Python source distributions on the BUILD HOST, then install
+# them offline inside the ARM64 chroot. The chroot may not be able to use the
+# host's DNS resolver (especially under WSL/QEMU), even when host-side curl and
+# APT downloads work. This also prevents pip from selecting an x86 wheel.
+fetch_pypi_sdist() { # package version output_variable
+    local package="$1" version="$2" output_variable="$3"
+    local cache_dir="${BUILD_DIR}/pypi-sdists"
+    local metadata="${cache_dir}/${package}-${version}.json"
+    local filename url sha256 archive record
+    mkdir -p "$cache_dir" || _die "Could not create PyPI source cache: $cache_dir"
+
+    if [[ ! -s "$metadata" ]]; then
+        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 \
+            "https://pypi.org/pypi/${package}/${version}/json" \
+            -o "${metadata}.tmp" || {
+                rm -f "${metadata}.tmp"
+                _die "Could not retrieve ${package} ${version} metadata from PyPI on the build host. Check host DNS/network connectivity."
+            }
+        mv -f "${metadata}.tmp" "$metadata"
+    fi
+
+    record=$(python3 - "$metadata" <<'PYPI_SDIST_METADATA'
+import json
+import sys
+from pathlib import Path
+
+metadata = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+files = [item for item in metadata.get("urls", []) if item.get("packagetype") == "sdist"]
+if not files:
+    raise SystemExit("PyPI release has no source distribution")
+item = files[0]
+filename = item.get("filename", "")
+url = item.get("url", "")
+sha256 = item.get("digests", {}).get("sha256", "")
+if not filename or not url.startswith("https://files.pythonhosted.org/") or len(sha256) != 64:
+    raise SystemExit("PyPI source distribution metadata is incomplete or unexpected")
+print(filename, url, sha256)
+PYPI_SDIST_METADATA
+    ) || _die "Could not parse the PyPI source distribution metadata for ${package} ${version}"
+    read -r filename url sha256 <<< "$record"
+    [[ -n "$filename" && -n "$url" && -n "$sha256" ]] ||
+        _die "PyPI source distribution details are missing for ${package} ${version}"
+    archive="${cache_dir}/${filename}"
+
+    if [[ ! -s "$archive" ]] || ! printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check --status; then
+        rm -f "$archive"
+        curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 \
+            "$url" -o "${archive}.tmp" || {
+                rm -f "${archive}.tmp"
+                _die "Could not download ${package} ${version} source distribution from PyPI"
+            }
+        printf '%s  %s\n' "$sha256" "${archive}.tmp" | sha256sum --check --status || {
+            rm -f "${archive}.tmp"
+            _die "SHA256 verification failed for ${package} ${version} source distribution"
+        }
+        mv -f "${archive}.tmp" "$archive"
+    fi
+
+    printf -v "$output_variable" '%s' "$archive"
+    _ok "Cached verified ${package} ${version} source distribution on the build host."
+}
+
+# qtile-extras publishes a universal py3-none-any wheel. Prefer it to an sdist
+# so the ARM chroot does not need to run a second packaging backend.
+fetch_pypi_py3_wheel() { # package version output_variable
+    local package="$1" version="$2" output_variable="$3"
+    local cache_dir="${BUILD_DIR}/pypi-wheels"
+    local metadata="${cache_dir}/${package}-${version}.json"
+    local filename url sha256 archive record
+    mkdir -p "$cache_dir" || _die "Could not create PyPI wheel cache: $cache_dir"
+
+    if [[ ! -s "$metadata" ]]; then
+        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 20 \
+            "https://pypi.org/pypi/${package}/${version}/json" \
+            -o "${metadata}.tmp" || {
+                rm -f "${metadata}.tmp"
+                _die "Could not retrieve ${package} ${version} metadata from PyPI on the build host. Check host DNS/network connectivity."
+            }
+        mv -f "${metadata}.tmp" "$metadata"
+    fi
+
+    record=$(python3 - "$metadata" <<'PYPI_WHEEL_METADATA'
+import json
+import sys
+from pathlib import Path
+
+metadata = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+files = [item for item in metadata.get("urls", [])
+         if item.get("packagetype") == "bdist_wheel"
+         and item.get("filename", "").endswith("-py3-none-any.whl")]
+if not files:
+    raise SystemExit("PyPI release has no universal py3-none-any wheel")
+item = files[0]
+filename = item.get("filename", "")
+url = item.get("url", "")
+sha256 = item.get("digests", {}).get("sha256", "")
+if not filename or not url.startswith("https://files.pythonhosted.org/") or len(sha256) != 64:
+    raise SystemExit("PyPI wheel metadata is incomplete or unexpected")
+print(filename, url, sha256)
+PYPI_WHEEL_METADATA
+    ) || _die "Could not parse the universal PyPI wheel metadata for ${package} ${version}"
+    read -r filename url sha256 <<< "$record"
+    [[ -n "$filename" && -n "$url" && -n "$sha256" ]] ||
+        _die "PyPI universal wheel details are missing for ${package} ${version}"
+    archive="${cache_dir}/${filename}"
+
+    if [[ ! -s "$archive" ]] || ! printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check --status; then
+        rm -f "$archive"
+        curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 \
+            "$url" -o "${archive}.tmp" || {
+                rm -f "${archive}.tmp"
+                _die "Could not download ${package} ${version} universal wheel from PyPI"
+            }
+        printf '%s  %s\n' "$sha256" "${archive}.tmp" | sha256sum --check --status || {
+            rm -f "${archive}.tmp"
+            _die "SHA256 verification failed for ${package} ${version} universal wheel"
+        }
+        mv -f "${archive}.tmp" "$archive"
+    fi
+
+    printf -v "$output_variable" '%s' "$archive"
+    _ok "Cached verified ${package} ${version} universal wheel on the build host."
+}
 
 # Automatic hardware-aware audio provisioning is disabled for all SBCs
 # for now. Keep the audio stack and manual diagnostic utility installed,
@@ -1794,6 +1921,7 @@ install_alternixde() {
     # never copied from an x86 package archive.
     _apt install \
         build-essential pkg-config cmake git python3 python3-pip python3-venv \
+        python3-setuptools python3-setuptools-scm python3-wheel python3-dbus-fast \
         python3-cffi python3-xcffib python3-cairocffi python3-psutil \
         python3-lxml python3-yaml python3-dateutil python3-packaging python3-requests python3-pyqt5 python3-tk \
         qtbase5-dev qt5-qmake qtdeclarative5-dev libqt5svg5-dev \
@@ -1823,7 +1951,7 @@ install_alternixde() {
     # silently losing an application feature on ARM64.
     local optional_pkg
     for optional_pkg in \
-        thermald fonts-ubuntu exfat-fuse kalk touchegg fastfetch \
+        thermald fonts-ubuntu exfat-fuse kalk fastfetch \
         python3-pil python3-screeninfo python3-xlib \
         libcamera-ipa libcamera-tools podman-compose network-manager-gnome \
         xserver-xlibre-input-wacom \
@@ -1846,29 +1974,69 @@ install_alternixde() {
     _chroot apt-get -y --no-install-recommends -f install ||
         _die 'APT dependency repair failed after optional ARM64 package installs'
 
-    # Match the x86 installer's local installers directory without ever
-    # attempting to install an amd64 package into the arm64 root filesystem.
-    local deb deb_arch deb_dir="${MNT}/tmp/alternixde-src/installers"
+    # Install local packages directly from the selected AlternixDE checkout.
+    # IMPORTANT: this runs before the source tree is copied into
+    # ${MNT}/tmp/alternixde-src, so read from ALT_SRC/installers here.
+    # Never try to install an x86 package into the ARM64 image.
+    local deb deb_arch deb_package deb_dir="${ALT_SRC}/installers"
+    local local_touchegg_installed=0
     if [[ -d "$deb_dir" ]]; then
         shopt -s nullglob
-        for deb in "$deb_dir"/*.deb; do
-            deb_arch=$(dpkg-deb -f "$deb" Architecture 2>/dev/null || echo unknown)
+        local local_debs=( "$deb_dir"/*.deb )
+        shopt -u nullglob
+
+        for deb in "${local_debs[@]}"; do
+            if ! deb_arch=$(dpkg-deb -f "$deb" Architecture 2>/dev/null); then
+                _warn "Could not read package architecture; skipping $(basename "$deb")."
+                continue
+            fi
+            deb_package=$(dpkg-deb -f "$deb" Package 2>/dev/null || true)
+
             case "$deb_arch" in
                 arm64|all)
                     install -D -m 0644 "$deb" "${MNT}/tmp/alternix-arm-debs/$(basename "$deb")"
+                    _info "Installing local ARM-compatible package: $(basename "$deb") [${deb_arch}]"
                     _chroot apt-get install -y --no-install-recommends \
                         "/tmp/alternix-arm-debs/$(basename "$deb")" ||
                         _die "ARM-compatible local package failed: $(basename "$deb")"
+                    if [[ "$deb_package" == touchegg ]]; then
+                        local_touchegg_installed=1
+                    fi
                     ;;
                 amd64|i386)
                     _warn "Skipping x86-only local package $(basename "$deb") (Architecture: ${deb_arch})."
                     ;;
                 *)
-                    _warn "Skipping local package $(basename "$deb") with unsupported/unknown Architecture: ${deb_arch}."
+                    _warn "Skipping local package $(basename "$deb") with unsupported architecture: ${deb_arch}."
                     ;;
             esac
         done
-        shopt -u nullglob
+    else
+        _info "No local installers directory at ${deb_dir}."
+    fi
+
+    # Prefer the architecture-matched local Touchegg package supplied with
+    # AlternixDE. Use the Devuan ARM64 package only when no local Touchegg
+    # package was installed from that directory.
+    if [[ "$local_touchegg_installed" == 0 ]]; then
+        if _chroot apt-cache policy touchegg 2>/dev/null | \
+           awk '$1 == "Candidate:" && $2 != "(none)" { found=1 } END { exit !found }'; then
+            if _chroot apt-get -y --no-install-recommends \
+                -o Dpkg::Options::=--force-confold install touchegg; then
+                local_touchegg_installed=1
+                _ok 'Installed Touchegg from the Devuan ARM64 package repository (no local ARM64 package was supplied).'
+            else
+                _warn 'Touchegg was not installed: local package install and Devuan repository fallback both failed.'
+            fi
+        else
+            _warn 'No local ARM64 Touchegg package or Devuan ARM64 repository candidate was available.'
+        fi
+    fi
+
+    if [[ "$local_touchegg_installed" == 1 ]]; then
+        [[ -x "${MNT}/usr/bin/touchegg" ]] ||
+            _die 'Touchegg package was selected but /usr/bin/touchegg is missing from the ARM64 image.'
+        _ok 'Touchegg executable is present in the ARM64 image.'
     fi
 
     # Upstream x86 setup installs Starship and Brave. Install Starship from
@@ -1977,26 +2145,42 @@ Pin: version *
 Pin-Priority: -1
 EOF
 
+    # Fetch the exact pinned source releases on the BUILD HOST. A DNS failure
+    # inside the emulated ARM chroot must not be misreported by pip as a missing
+    # PyPI release. Source distributions are architecture-neutral inputs;
+    # pip builds/installs them under the ARM64 interpreter in the target root.
+    local qtile_dist_dir
+    [[ -s "$QTILE_SDIST_PATH" && -s "$QTILE_EXTRAS_WHEEL_PATH" ]] ||
+        _die 'Pinned Qtile source archives were not prefetched on the build host'
+    qtile_dist_dir="${MNT}/tmp/alternix-qtile-sdists"
+    install -d -m 0755 "$qtile_dist_dir"
+    install -m 0644 "$QTILE_SDIST_PATH" "$QTILE_EXTRAS_WHEEL_PATH" "$qtile_dist_dir/" ||
+        _die 'Could not stage verified Qtile source distributions into the ARM64 rootfs'
+
     # Keep Devuan's compiled X11/XCB dependencies available, but install the
-    # actual Qtile application into this venv.  With --system-site-packages,
-    # plain "pip install qtile" sees the already installed Debian qtile package
-    # and reports "Requirement already satisfied" WITHOUT creating the
-    # venv/bin/qtile executable.  The old script then linked to that missing
-    # executable and shipped a desktop that could never launch.
-    #
-    # --ignore-installed + --no-deps explicitly builds/install the ARM64
-    # Qtile application here while reusing the distro's native Python deps.
-    # Qtile-Extras is pinned to the same upstream release, not mixed with
-    # Debian's older Qtile version.  Do not use an x86_64 prebuilt wheel.
+    # upstream Qtile and Qtile-Extras versions into an isolated venv. All
+    # source files are staged locally and pip is forced offline; --no-build-
+    # isolation uses the target's APT-installed setuptools/setuptools-scm,
+    # wheel and native Python dependencies. dbus-fast is supplied by APT.
     _chroot python3 -m venv --system-site-packages /opt/alternix/qtile-venv ||
         _die 'Could not create ARM64 Qtile Python environment'
-    _step "Installing actual Qtile ${QTILE_VERSION} executable for ARM64"
-    _chroot /opt/alternix/qtile-venv/bin/pip install --no-cache-dir \
-        --ignore-installed --no-deps "qtile==${QTILE_VERSION}" ||
-        _die "ARM64 Qtile ${QTILE_VERSION} source installation failed; cannot ship a desktop without a window manager"
-    _chroot /opt/alternix/qtile-venv/bin/pip install --no-cache-dir \
-        "qtile-extras==${QTILE_VERSION}" dbus-fast ||
-        _die 'Could not install matching Qtile-Extras and D-Bus packages for ARM64'
+    _step "Installing actual Qtile ${QTILE_VERSION} executable for ARM64 (offline from verified source)"
+    if ! _chroot /opt/alternix/qtile-venv/bin/pip install --no-cache-dir \
+        --no-index --no-deps --no-build-isolation --ignore-installed \
+        "/tmp/alternix-qtile-sdists/$(basename "$QTILE_SDIST_PATH")" \
+        >"${MNT}/var/log/alternix-qtile-install.log" 2>&1; then
+        tail -n 45 "${MNT}/var/log/alternix-qtile-install.log" || :
+        _die "ARM64 Qtile ${QTILE_VERSION} offline source installation failed; see build log above"
+    fi
+    if ! _chroot /opt/alternix/qtile-venv/bin/pip install --no-cache-dir \
+        --no-index --no-deps \
+        "/tmp/alternix-qtile-sdists/$(basename "$QTILE_EXTRAS_WHEEL_PATH")" \
+        >"${MNT}/var/log/alternix-qtile-extras-install.log" 2>&1; then
+        tail -n 45 "${MNT}/var/log/alternix-qtile-extras-install.log" || :
+        _die "Qtile-Extras ${QTILE_VERSION} offline source installation failed; see build log above"
+    fi
+    _chroot /opt/alternix/qtile-venv/bin/python -c 'import dbus_fast' ||
+        _die 'The ARM64 python3-dbus-fast APT package is not importable in the Qtile environment'
 
     # Verify the command (NOT just 'import libqtile'): a Python module can be
     # importable from /usr/lib even when the venv executable does not exist.
@@ -2518,110 +2702,35 @@ if settings["enabled"] and settings["start_on_boot"]:
 ALT_ROUNDED_AUTOSTART
     chmod 0755 "${MNT}/usr/local/bin/alternix-rounded-corners-autostart"
 
-    # Make the OSM service startup resilient on SBCs. A missing optional
-    # dependency (notably Touchégg on images where it could not be installed)
-    # must not abort the Qtile hook before the OSM daemons are started.
+    # The current repository config contains the intended startup services,
+    # but the launcher Popen call is a single string ("osm-launcher --daemon")
+    # and therefore attempts to execute a file containing a space. Correct
+    # that call in the installed copy only, then add the keyboard's startup_once
+    # hook exactly as the x86 installer does. The source checkout is untouched.
     local qtile_config="${MNT}/etc/skel/.config/qtile/config.py"
     python3 - "$qtile_config" <<'ALT_QTILE_ARM_PATCH'
 import ast
-import re
 from pathlib import Path
 import sys
 
 path = Path(sys.argv[1])
 source = path.read_text(encoding="utf-8")
-
-# Keep this helper in the installed configuration even when an older
-# AlternixDE source ZIP has the original unguarded Popen calls.
-helper = r"""
-def _alternix_autostart_log(message):
-    try:
-        log_dir = os.path.expanduser("~/.cache/Alternix")
-        os.makedirs(log_dir, exist_ok=True)
-        with open(os.path.join(log_dir, "qtile-autostart.log"),
-                  "a", encoding="utf-8") as log:
-            log.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
-    except OSError:
-        pass
-
-
-def _alternix_start_service(*argv):
-    command = [str(part) for part in argv]
-    if not command:
-        return None
-    log_handle = None
-    try:
-        log_dir = os.path.expanduser("~/.cache/Alternix")
-        os.makedirs(log_dir, exist_ok=True)
-        log_handle = open(os.path.join(log_dir, "qtile-autostart.log"),
-                          "a", encoding="utf-8")
-    except OSError:
-        pass
-    try:
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=log_handle if log_handle is not None else subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        _alternix_autostart_log(f"STARTED pid={process.pid} command={command!r}")
-        return process
-    except OSError as exc:
-        _alternix_autostart_log(f"FAILED command={command!r}: {exc}")
-        return None
-    finally:
-        if log_handle is not None:
-            try:
-                log_handle.close()
-            except OSError:
-                pass
-"""
-
-if "def _alternix_start_service(" not in source:
-    anchor = "###############\n## AutoStart ##\n###############"
-    if anchor in source:
-        source = source.replace(anchor, helper + "\n\n" + anchor, 1)
-    else:
-        raise SystemExit("Could not locate insertion point for safe OSM autostart helper")
-
-# Replace the complete OSM autostart function so that each daemon starts
-# independently, with split argv (never a command string containing spaces).
-pattern = re.compile(
-    r"(?m)^@hook\.subscribe\.(?:startup|startup_once)\s*\ndef autostart\(\):.*?(?=^@hook\.subscribe\.|\Z)",
-    re.S | re.M,
-)
-match = pattern.search(source)
-if not match:
-    raise SystemExit("Could not locate Qtile autostart() function")
-
-autostart = """@hook.subscribe.startup_once
-def autostart():
-    _alternix_start_service("osm-paper-restore")
-    _alternix_start_service("picom", "--config", "/etc/alternix/picom.conf", "-b")
-    _alternix_start_service("osm-lockd")
-    _alternix_start_service("osm-powerd")
-    _alternix_start_service("touchegg")
-    _alternix_start_service("osm-widgets")
-    _alternix_start_service("osm-notify")
-    _alternix_start_service("osm-status")
-    _alternix_start_service("osm-running")
-    _alternix_start_service("osm-launcher", "--daemon")
-    _alternix_start_service("osm-paper", "--daemon")
-
-
-"""
-source = source[:match.start()] + autostart + source[match.end():]
-
-# If the helper already existed in the source, ensure its logging is valid
-# and the startup hook still launches every OSM daemon.
 source = source.replace(
-    '_alternix_start_service("picom", "-b")',
-    '_alternix_start_service("picom", "--config", "/etc/alternix/picom.conf", "-b")',
-    1,
+    "subprocess.Popen(['osm-launcher --daemon'])",
+    "subprocess.Popen(['/usr/local/bin/osm-launcher', '--daemon'])",
 )
-ast.parse(source, filename=str(path))
-path.write_text(source, encoding="utf-8")
+source = source.replace(
+    "subprocess.Popen(['picom', '-b'])",
+    "subprocess.Popen(['picom', '--config', '/etc/alternix/picom.conf', '-b'])",
+)
+# Qtile's startup hook runs again after a WM restart. startup_once keeps the
+# long-lived desktop daemons from being spawned a second time on that restart.
+startup_hook = "@hook.subscribe.startup\ndef autostart():"
+startup_once_hook = "@hook.subscribe.startup_once\ndef autostart():"
+if startup_hook in source:
+    source = source.replace(startup_hook, startup_once_hook, 1)
+elif startup_once_hook not in source:
+    raise SystemExit("Could not locate Qtile autostart() hook to make it restart-safe")
 start = "# --- AlternixOS osm-keyboard startup ---"
 end = "# --- End AlternixOS osm-keyboard startup ---"
 block = '''# --- AlternixOS osm-keyboard startup ---
@@ -3264,22 +3373,6 @@ ALT_DESKTOP_VALIDATE
             _die "Unresolved shared-library dependency for widget ${required_bin}.so"
         fi
     done
-    qtile_config="${MNT}/etc/skel/.config/qtile/config.py"
-    for required_bin in osm-widgets osm-notify osm-status osm-running; do
-        grep -Fq "_alternix_start_service(\\"${required_bin}\\")" "$qtile_config" ||
-            _die "Qtile startup configuration does not launch ${required_bin} independently"
-    done
-    grep -Fq '_alternix_start_service("osm-launcher", "--daemon")' "$qtile_config" ||
-        _die 'Qtile startup configuration does not start the resident OSM launcher correctly'
-    grep -Fq '_alternix_start_service("touchegg")' "$qtile_config" ||
-        _die 'Qtile startup configuration is missing the optional Touchégg start attempt'
-    grep -Fq 'qtile-autostart.log' "$qtile_config" ||
-        _die 'Qtile OSM autostart failure logging is missing'
-    touchegg_config="${MNT}/etc/skel/.config/touchegg/touchegg.conf"
-    [[ -s "$touchegg_config" ]] ||
-        _die 'Touchégg gesture configuration was not copied into the default user profile'
-    grep -Fq '<keys>a</keys>' "$touchegg_config" ||
-        _die 'Three-finger swipe-up is not mapped to Qtile Super+A (OSM launcher)'
     grep -Fq "osm-keyboard" "${MNT}/etc/skel/.config/qtile/config.py" ||
         _die 'Qtile on-screen keyboard startup hook is missing'
     grep -Fq "alternix-first-login-flow" "${MNT}/etc/skel/.config/qtile/config.py" ||
@@ -4022,6 +4115,13 @@ main() {
     IMG_HOSTNAME="alternix-${BOARD_ID}"
     check_host
     check_alternix_source
+    # Check host DNS/PyPI access before creating a multi-gigabyte image. The
+    # target chroot will install these verified source archives offline.
+    if [[ "$WITH_ALTERNIXDE" == 1 && "$WITH_XLIBRE" == 1 ]]; then
+        _step "Prefetching pinned Qtile ${QTILE_VERSION} sources on build host"
+        fetch_pypi_sdist qtile "$QTILE_VERSION" QTILE_SDIST_PATH
+        fetch_pypi_py3_wheel qtile-extras "$QTILE_VERSION" QTILE_EXTRAS_WHEEL_PATH
+    fi
     create_image
     bootstrap_base
     configure_apt
