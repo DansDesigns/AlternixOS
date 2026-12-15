@@ -2828,10 +2828,7 @@ source = source.replace(
     "subprocess.Popen(['osm-launcher --daemon'])",
     "subprocess.Popen(['/usr/local/bin/osm-launcher', '--daemon'])",
 )
-source = source.replace(
-    "subprocess.Popen(['picom', '-b'])",
-    "subprocess.Popen(['picom', '--config', '/etc/alternix/picom.conf', '-b'])",
-)
+# Let picom use its normal per-user XDG config: ~/.config/picom/picom.conf.
 # Qtile's startup hook runs again after a WM restart. startup_once keeps the
 # long-lived desktop daemons from being spawned a second time on that restart.
 startup_hook = "@hook.subscribe.startup\ndef autostart():"
@@ -2926,21 +2923,40 @@ path.write_text(source, encoding="utf-8")
 ALT_QTILE_ARM_PATCH
     [[ $? -eq 0 ]] || _die 'Could not patch/validate the installed Qtile startup configuration.'
 
-    # Configure a conservative XRender compositor backend. This is compatible
-    # with FKMS/KMS X11 sessions and avoids assuming a working GLX compositor.
-    mkdir -p "${MNT}/etc/alternix"
-    cat > "${MNT}/etc/alternix/picom.conf" <<'ALT_PICOM'
-backend = "xrender";
-vsync = false;
-shadow = true;
-shadow-radius = 10;
-shadow-opacity = 0.35;
-fading = true;
-fade-delta = 5;
-inactive-opacity = 0.94;
-frame-opacity = 0.90;
-ALT_PICOM
-    chmod 0644 "${MNT}/etc/alternix/picom.conf"
+    # Picom remains a per-user XDG setting. The original AlternixDE config
+    # was copied from configs/ into /etc/skel above; preserve all of its other
+    # compositor settings and change only the backend for ARM SBCs. The GLX
+    # backend is unsuitable for this ARM image profile, so line 165 (or wherever
+    # the backend directive moves in a later config revision) is forced to XRender.
+    local arm_picom_config="${MNT}/etc/skel/.config/picom/picom.conf"
+    python3 - "$arm_picom_config" <<'ALT_ARM_PICOM_PATCH'
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+if not path.is_file():
+    raise SystemExit(f"Expected per-user Picom config is missing: {path}")
+source = path.read_text(encoding="utf-8")
+pattern = re.compile(
+    r'(?m)^([ \t]*backend[ \t]*=[ \t]*)"[^"\r\n]*"([ \t]*;?[ \t]*(?:#.*)?)$'
+)
+matches = list(pattern.finditer(source))
+if len(matches) != 1:
+    raise SystemExit(
+        f"Expected exactly one active backend directive in {path}; found {len(matches)}"
+    )
+match = matches[0]
+# Retain indentation, statement terminator and any trailing comment.
+updated_line = match.group(1) + '"xrender"' + match.group(2)
+source = source[:match.start()] + updated_line + source[match.end():]
+path.write_text(source, encoding="utf-8")
+if not re.search(r'(?m)^[ \t]*backend[ \t]*=[ \t]*"xrender"[ \t]*;?[ \t]*(?:#.*)?$', source):
+    raise SystemExit(f"Failed to set the ARM Picom backend to XRender in {path}")
+print(f"  Patched {path}: backend = \"xrender\"")
+ALT_ARM_PICOM_PATCH
+    [[ $? -eq 0 ]] || _die 'Could not patch the per-user ARM Picom backend to XRender.'
+    chmod 0644 "$arm_picom_config"
     if ! _chroot /opt/alternix/qtile-venv/bin/qtile check -c \
             /etc/skel/.config/qtile/config.py \
             >"${MNT}/var/log/alternix-qtile-final-check.log" 2>&1; then
@@ -3563,10 +3579,15 @@ ALT_DESKTOP_VALIDATE
         _die 'Alternix Windows desktop helper is missing'
     [[ -x "${MNT}/usr/local/bin/alternix-audio-fix.sh" ]] ||
         _die 'Alternix audio provisioning/diagnostic utility is missing'
-    grep -Fq "/etc/alternix/picom.conf" "${MNT}/etc/skel/.config/qtile/config.py" ||
-        _die 'Qtile is not configured to launch picom with the ARM compositor profile'
-    [[ -s "${MNT}/etc/alternix/picom.conf" ]] ||
-        _die 'ARM picom configuration is missing'
+    grep -Fq "subprocess.Popen(['picom', '-b'])" "${MNT}/etc/skel/.config/qtile/config.py" ||
+        _die 'Qtile is not configured to launch picom using its per-user XDG configuration'
+    [[ -s "${MNT}/etc/skel/.config/picom/picom.conf" ]] ||
+        _die 'Per-user ARM picom configuration is missing'
+    grep -Eq '^[[:space:]]*backend[[:space:]]*=[[:space:]]*"xrender"[[:space:]]*;?([[:space:]]*#.*)?$' \
+        "${MNT}/etc/skel/.config/picom/picom.conf" ||
+        _die 'ARM Picom config does not select the required XRender backend'
+    [[ ! -e "${MNT}/etc/alternix/picom.conf" ]] ||
+        _die 'Legacy system-wide ARM picom configuration must not be installed'
     [[ -s "${MNT}/usr/share/applications/osm-keyboard.desktop" ]] ||
         _die 'On-screen keyboard desktop entry is missing'
     [[ -s "${MNT}/usr/share/applications/welcome.desktop" ]] ||
